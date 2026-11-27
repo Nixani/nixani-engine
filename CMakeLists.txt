@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.25)
 
-project(nixani-engine VERSION 1.3.0 LANGUAGES C CXX)
+project(nixani-engine VERSION 1.3.1 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -193,17 +193,18 @@ nxe_patch_chiaki(regist.c
 # - A STUN server that answers with a private address (10/8, 172.16/12, 192.168/16, 100.64/10, ...)
 #   is not telling this network's internet address: such an answer is skipped and the next server
 #   asked (upstream chiaki-ng #891). nxe_stun_address_is_private is also what --selftest checks.
-# - The test whether a "derived" candidate is a local address compared one character too many (the
-#   terminating zero), so it never matched.
+# - NOT changed (reverted 27 Nov 2026): holepunch.c's test whether a "derived" candidate is a local address
+#   compares one character too many, so it never matches, and every internet stream sends the console the
+#   remote candidate's address. Engine 1.3.0 "fixed" the comparison; behind a double or carrier-grade NAT the
+#   console was then told this PC's private address for the stream: the handshake answered, every stream
+#   packet after it went unanswered ("StreamConnection didn't receive bang"), while 1.2.0 worked. Upstream
+#   chiaki-ng's behaviour is what internet play is known to work with: keep it.
 nxe_patch_chiaki(remote/stun.h
 	"static bool stun_get_external_address_from_server(ChiakiLog *log, StunServer *server, char *address, uint16_t *port, chiaki_socket_t *sock, bool ipv4);"
 	"static bool stun_get_external_address_from_server(ChiakiLog *log, StunServer *server, char *address, uint16_t *port, chiaki_socket_t *sock, bool ipv4);\n\nint nxe_stun_address_is_private(const char *address)\n{\n    unsigned int a = 0, b = 0, c = 0, d = 0;\n    if(!address || sscanf(address, \"%u.%u.%u.%u\", &a, &b, &c, &d) != 4)\n        return 0;\n    return a == 0 || a == 10 || a == 127 || (a == 100 && b >= 64 && b <= 127) || (a == 169 && b == 254) || (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 168);\n}"
 	"inet_ntop(AF_INET, &addr, address, INET_ADDRSTRLEN);"
 	"inet_ntop(AF_INET, &addr, address, INET_ADDRSTRLEN);\n                if(nxe_stun_address_is_private(address))\n                {\n                    CHIAKI_LOGW(log, \"remote/stun.h: STUN server %s:%d answered with a private address (%s), not this network's internet address: skipped\", server->host, server->port, address);\n                    return false;\n                }")
 nxe_patch_chiaki(remote/holepunch.c
-	"strncmp(selected_candidate->addr, \"10.\", 4)" "strncmp(selected_candidate->addr, \"10.\", 3)"
-	"strncmp(selected_candidate->addr, \"192.168.\", 9)" "strncmp(selected_candidate->addr, \"192.168.\", 8)"
-	"strncmp(selected_candidate->addr, compare_addr, 9)" "strncmp(selected_candidate->addr, compare_addr, strlen(compare_addr))"
 	# The session's state lock was left locked on every way out of "create the PSN session" and "wait for the console"
 	# but the good one: a cancel, an answer without the expected fields, an unexpected notification. The thread then
 	# ended holding it, and the clean-up (chiaki_holepunch_session_fini, on the command thread) waited for it for
