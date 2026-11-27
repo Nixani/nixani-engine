@@ -24,6 +24,7 @@
 #include <chiaki/orientation.h>
 #include <chiaki/regist.h>
 #include <chiaki/remote/holepunch.h>
+#include <chiaki/remote/rudp.h>
 #include <chiaki/session.h>
 #include <chiaki/videoreceiver.h>
 
@@ -32,9 +33,11 @@
 #include <Windows.h>
 #include <avrt.h>
 #include <iphlpapi.h>
+#include <qos2.h> // types only: qwave.dll is loaded when packet priority is asked for
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cstdarg>
 #include <cstdio>
 #include <memory>
@@ -46,6 +49,23 @@
 #ifndef NXE_VERSION
 #define NXE_VERSION "0.0.0"
 #endif
+
+// Numbers that cross into libchiaki through the changed copies of its files (see CMakeLists.txt):
+// the minimum bitrate written into the stream request, the target bitrate the console last named, how
+// often a socket woke up with nothing to read, and why a link or a PSN link failed.
+extern "C" {
+extern unsigned int nxe_min_bandwidth_kbps;
+extern unsigned int nxe_console_target_bitrate;
+extern unsigned long nxe_spurious_wakeups;
+extern int nxe_inject_wouldblock;
+extern int nxe_psn_regist_timed_out;
+extern int nxe_regist_stage;
+extern unsigned int nxe_regist_http;
+extern unsigned int nxe_regist_reason;
+extern int nxe_regist_search_sent;
+extern int nxe_regist_last_wsa;
+int nxe_stun_address_is_private(const char *address);
+}
 
 namespace {
 
@@ -59,11 +79,14 @@ using nxe::Writer;
 HANDLE gOut = INVALID_HANDLE_VALUE;
 std::mutex gOutMutex;
 ChiakiLog gLog{};
+bool gLogToStdout = false; // --selftest: log lines go to the console window, there is no client
 
 void Send(Writer &w)
 {
 	const std::vector<uint8_t> &frame = w.frame();
 	std::lock_guard lock(gOutMutex);
+	if(gOut == INVALID_HANDLE_VALUE)
+		return; // --selftest: no client to send to
 	size_t done = 0;
 	while(done < frame.size())
 	{
@@ -84,11 +107,16 @@ enum LogLevel : uint8_t { kError = 0, kWarning = 1, kInfo = 2, kDebug = 3 };
 
 void Log(LogLevel level, const char *fmt, ...)
 {
-	char text[1024];
+	char text[2048];
 	va_list args;
 	va_start(args, fmt);
 	vsnprintf(text, sizeof(text), fmt, args);
 	va_end(args);
+	if(gLogToStdout)
+	{
+		std::printf("log  %s\n", text);
+		return;
+	}
 	Writer w(Msg::Log);
 	w.u8(level).str(text);
 	Send(w);
@@ -96,6 +124,11 @@ void Log(LogLevel level, const char *fmt, ...)
 
 void OnChiakiLog(ChiakiLogLevel level, const char *msg, void *)
 {
+	if(gLogToStdout)
+	{
+		std::printf("log  [chiaki] %s\n", msg);
+		return;
+	}
 	Writer w(Msg::Log);
 	w.u8(level == CHIAKI_LOG_ERROR ? kError : level == CHIAKI_LOG_WARNING ? kWarning : level == CHIAKI_LOG_INFO ? kInfo : kDebug);
 	w.str(std::string("[chiaki] ") + msg);
@@ -127,32 +160,110 @@ void BoostCurrentThread()
 
 ChiakiDiscoveryService gDiscovery{};
 bool gDiscoveryRunning = false;
+std::mutex gDiscoveryMutex;              // DiscoveryStart / Stop come from the command thread, a rebuild from the network watcher
+std::vector<std::string> gDiscoveryExtra; // consoles' last addresses, searched directly as well (DiscoveryStart, protocol 5)
+std::string gDiscoverySubnets;            // what the search was last built from, to see whether a network change matters
 
-// Directed broadcast address (addr | ~mask) of every up Ethernet / Wi-Fi adapter.
-std::vector<sockaddr_storage> SubnetBroadcasts()
+// Developer runs: NXE_NET_SANDBOX=1 keeps every discovery and wake packet on this PC (addresses in
+// 127.0.0.0/8 only), so tests can run against a stand-in console without sending anything to the network.
+bool NetSandbox()
 {
-	std::vector<sockaddr_storage> out;
-	ULONG size = 0;
-	if(GetAdaptersInfo(nullptr, &size) != ERROR_BUFFER_OVERFLOW)
-		return out;
-	std::unique_ptr<uint8_t[]> buf(new uint8_t[size]);
-	auto *info = reinterpret_cast<IP_ADAPTER_INFO *>(buf.get());
-	if(GetAdaptersInfo(info, &size) != NO_ERROR)
-		return out;
-	for(auto *a = info; a; a = a->Next)
+	static const bool on = [] {
+		char v[8] = {};
+		return GetEnvironmentVariableA("NXE_NET_SANDBOX", v, sizeof(v)) > 0 && v[0] == '1';
+	}();
+	return on;
+}
+
+bool ParseIpv4(const std::string &text, in_addr &out)
+{
+	return !text.empty() && inet_pton(AF_INET, text.c_str(), &out) == 1;
+}
+
+bool IsLoopback(const std::string &text)
+{
+	in_addr a{};
+	return ParseIpv4(text, a) && (ntohl(a.s_addr) >> 24) == 127;
+}
+
+std::string Ipv4Text(in_addr a)
+{
+	char s[INET_ADDRSTRLEN] = {};
+	inet_ntop(AF_INET, &a, s, sizeof(s));
+	return s;
+}
+
+std::string Narrow(const wchar_t *w)
+{
+	if(!w)
+		return {};
+	const int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
+	std::string s(static_cast<size_t>(n > 0 ? n - 1 : 0), '\0');
+	WideCharToMultiByte(CP_UTF8, 0, w, -1, s.data(), n, nullptr, nullptr);
+	return s;
+}
+
+// A local network this PC is on: an up Ethernet or Wi-Fi adapter with an IPv4 address.
+struct Subnet {
+	std::string adapter; // Windows' name for it ("Wi-Fi")
+	in_addr address{}, mask{}, broadcast{};
+};
+
+// Adapter names and descriptions that belong to VPN software (its traffic leaves through a tunnel).
+bool LooksLikeVpn(const std::string &nameAndDescription, ULONG ifType)
+{
+	if(ifType == IF_TYPE_PPP || ifType == IF_TYPE_TUNNEL || ifType == IF_TYPE_PROP_VIRTUAL)
+		return true;
+	std::string s = nameAndDescription;
+	std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+	for(const char *w : {"vpn", "wireguard", "wintun", "tap-windows", "tap adapter", "openvpn", "nordlynx", "tailscale", "zerotier", "proton", "expressvpn",
+	                     "mullvad", "fortinet", "anyconnect", "globalprotect", "hamachi", "radmin"})
+		if(s.find(w) != std::string::npos)
+			return true;
+	return false;
+}
+
+// The local networks to search, and (for the log) the up adapters that are left out.
+std::vector<Subnet> LocalSubnets(std::vector<std::string> *leftOut = nullptr)
+{
+	std::vector<Subnet> out;
+	ULONG size = 16 * 1024;
+	std::vector<uint8_t> buf(size);
+	const ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+	ULONG r = GetAdaptersAddresses(AF_INET, flags, nullptr, reinterpret_cast<IP_ADAPTER_ADDRESSES *>(buf.data()), &size);
+	if(r == ERROR_BUFFER_OVERFLOW)
 	{
-		if(a->Type != MIB_IF_TYPE_ETHERNET && a->Type != IF_TYPE_IEEE80211)
+		buf.resize(size);
+		r = GetAdaptersAddresses(AF_INET, flags, nullptr, reinterpret_cast<IP_ADAPTER_ADDRESSES *>(buf.data()), &size);
+	}
+	if(r != NO_ERROR)
+		return out;
+	for(auto *a = reinterpret_cast<IP_ADAPTER_ADDRESSES *>(buf.data()); a; a = a->Next)
+	{
+		if(a->OperStatus != IfOperStatusUp || a->IfType == IF_TYPE_SOFTWARE_LOOPBACK)
 			continue;
-		for(auto *ip = &a->IpAddressList; ip; ip = ip->Next)
+		const std::string name = Narrow(a->FriendlyName);
+		const bool lan = a->IfType == IF_TYPE_ETHERNET_CSMACD || a->IfType == IF_TYPE_IEEE80211;
+		const bool vpn = LooksLikeVpn(name + " " + Narrow(a->Description), a->IfType);
+		if(!lan || vpn)
 		{
-			in_addr addr{}, mask{};
-			if(inet_pton(AF_INET, ip->IpAddress.String, &addr) != 1 || inet_pton(AF_INET, ip->IpMask.String, &mask) != 1 || addr.s_addr == 0)
+			if(leftOut)
+				leftOut->push_back("'" + name + "'" + (vpn ? " (VPN)" : " (type " + std::to_string(a->IfType) + ")"));
+			continue;
+		}
+		for(auto *u = a->FirstUnicastAddress; u; u = u->Next)
+		{
+			if(!u->Address.lpSockaddr || u->Address.lpSockaddr->sa_family != AF_INET || u->OnLinkPrefixLength > 32)
 				continue;
-			sockaddr_storage ss{};
-			auto *sin = reinterpret_cast<sockaddr_in *>(&ss);
-			sin->sin_family = AF_INET;
-			sin->sin_addr.s_addr = addr.s_addr | ~mask.s_addr;
-			out.push_back(ss);
+			Subnet s;
+			s.adapter = name;
+			s.address = reinterpret_cast<sockaddr_in *>(u->Address.lpSockaddr)->sin_addr;
+			if(s.address.s_addr == 0)
+				continue;
+			const uint32_t mask = u->OnLinkPrefixLength == 0 ? 0 : 0xFFFFFFFFu << (32 - u->OnLinkPrefixLength);
+			s.mask.s_addr = htonl(mask);
+			s.broadcast.s_addr = s.address.s_addr | ~s.mask.s_addr;
+			out.push_back(s);
 		}
 	}
 	return out;
@@ -174,15 +285,57 @@ void OnHosts(ChiakiDiscoveryHost *hosts, size_t count, void *)
 	Send(w);
 }
 
-void DiscoveryStart()
+// The text that says what a search goes to; equal texts = nothing to rebuild.
+std::string DescribeSubnets(const std::vector<Subnet> &subnets)
+{
+	std::string s;
+	for(const Subnet &n : subnets)
+		s += (s.empty() ? "" : ", ") + Ipv4Text(n.broadcast) + " ('" + n.adapter + "')";
+	return s;
+}
+
+void DiscoveryStopLocked()
+{
+	if(!gDiscoveryRunning)
+		return;
+	chiaki_discovery_service_fini(&gDiscovery);
+	gDiscoveryRunning = false;
+}
+
+void DiscoveryStartLocked(const char *why)
 {
 	if(gDiscoveryRunning)
 		return;
+	const bool sandbox = NetSandbox();
+	std::vector<std::string> leftOut;
+	const std::vector<Subnet> subnets = sandbox ? std::vector<Subnet>{} : LocalSubnets(&leftOut);
+	gDiscoverySubnets = DescribeSubnets(subnets);
+
 	sockaddr_storage sendAddr{};
 	auto *sin = reinterpret_cast<sockaddr_in *>(&sendAddr);
 	sin->sin_family = AF_INET;
-	sin->sin_addr.s_addr = INADDR_BROADCAST;
-	std::vector<sockaddr_storage> broadcasts = SubnetBroadcasts();
+	sin->sin_addr.s_addr = sandbox ? htonl(INADDR_LOOPBACK) : INADDR_BROADCAST;
+	// The search goes to 255.255.255.255 (which Windows sends out of one adapter only), to each subnet's own
+	// broadcast address, and straight to the consoles' last addresses (some routers pass no broadcasts).
+	std::vector<sockaddr_storage> extra;
+	auto add = [&](in_addr a) {
+		sockaddr_storage ss{};
+		auto *s = reinterpret_cast<sockaddr_in *>(&ss);
+		s->sin_family = AF_INET;
+		s->sin_addr = a;
+		extra.push_back(ss);
+	};
+	for(const Subnet &n : subnets)
+		add(n.broadcast);
+	std::string direct;
+	for(const std::string &a : gDiscoveryExtra)
+	{
+		in_addr x{};
+		if(!ParseIpv4(a, x) || (sandbox && !IsLoopback(a)) || (!sandbox && IsLoopback(a)))
+			continue;
+		add(x);
+		direct += (direct.empty() ? "" : ", ") + a;
+	}
 
 	ChiakiDiscoveryServiceOptions opts{};
 	opts.ping_ms = 500;
@@ -190,8 +343,8 @@ void DiscoveryStart()
 	opts.host_drop_pings = 3;
 	opts.send_addr = &sendAddr;
 	opts.send_addr_size = sizeof(sockaddr_in);
-	opts.broadcast_addrs = broadcasts.empty() ? nullptr : broadcasts.data();
-	opts.broadcast_num = broadcasts.size();
+	opts.broadcast_addrs = extra.empty() ? nullptr : extra.data();
+	opts.broadcast_num = extra.size();
 	opts.cb = &OnHosts;
 	opts.cb_user = nullptr;
 	const ChiakiErrorCode err = chiaki_discovery_service_init(&gDiscovery, &opts, &gLog);
@@ -201,15 +354,172 @@ void DiscoveryStart()
 		return;
 	}
 	gDiscoveryRunning = true;
-	Log(kInfo, "Discovery running on %zu subnet(s)", broadcasts.size());
+	std::string left;
+	for(const std::string &l : leftOut)
+		left += (left.empty() ? "" : ", ") + l;
+	Log(kInfo, "Discovery running on %zu subnet(s)%s%s%s%s%s%s%s", subnets.size(), subnets.empty() ? "" : ": ", gDiscoverySubnets.c_str(),
+	    direct.empty() ? "" : "; also searched directly: ", direct.c_str(), left.empty() ? "" : "; not searched: ", left.c_str(),
+	    sandbox ? " (sandbox: this PC only)" : why);
+}
+
+// Watches Windows for address changes (a laptop joining Wi-Fi after the start, a new network, a VPN
+// switching on) and builds the search again when the local networks are not the same any more.
+HANDLE gNetChanged = nullptr;
+
+void CALLBACK OnAddressChange(PVOID, PMIB_UNICASTIPADDRESS_ROW, MIB_NOTIFICATION_TYPE)
+{
+	if(gNetChanged)
+		SetEvent(gNetChanged);
+}
+
+void StartNetworkWatch()
+{
+	static bool started = false;
+	if(started)
+		return;
+	started = true;
+	gNetChanged = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+	HANDLE notify = nullptr;
+	if(!gNetChanged || NotifyUnicastIpAddressChange(AF_INET, &OnAddressChange, nullptr, FALSE, &notify) != NO_ERROR)
+	{
+		Log(kWarning, "Discovery: network changes cannot be watched; the search keeps the networks it started with");
+		return;
+	}
+	std::thread([] {
+		SetThreadDescription(GetCurrentThread(), L"Network watch");
+		for(;;)
+		{
+			WaitForSingleObject(gNetChanged, INFINITE);
+			// A change comes in bursts (address removed, added, the route): wait until it settles.
+			while(WaitForSingleObject(gNetChanged, 2000) == WAIT_OBJECT_0)
+			{
+			}
+			std::lock_guard lock(gDiscoveryMutex);
+			if(!gDiscoveryRunning || NetSandbox())
+				continue;
+			const std::string now = DescribeSubnets(LocalSubnets());
+			if(now == gDiscoverySubnets)
+				continue;
+			Log(kInfo, "Discovery: the network changed (was: %s)", gDiscoverySubnets.empty() ? "none" : gDiscoverySubnets.c_str());
+			DiscoveryStopLocked();
+			DiscoveryStartLocked("; rebuilt after a network change");
+		}
+	}).detach();
+}
+
+void DiscoveryStart(Reader &r)
+{
+	// Protocol 5: addresses to search directly as well.
+	std::vector<std::string> extra;
+	if(r.left() >= 4)
+	{
+		const uint32_t count = std::min<uint32_t>(r.u32(), 16);
+		for(uint32_t i = 0; i < count && r.ok(); ++i)
+			if(std::string a = r.str(); r.ok() && !a.empty() && a.size() < 64)
+				extra.push_back(std::move(a));
+	}
+	std::lock_guard lock(gDiscoveryMutex);
+	if(gDiscoveryRunning && extra == gDiscoveryExtra)
+		return;
+	gDiscoveryExtra = std::move(extra);
+	DiscoveryStopLocked();
+	DiscoveryStartLocked("");
+	StartNetworkWatch();
 }
 
 void DiscoveryStop()
 {
-	if(!gDiscoveryRunning)
-		return;
-	chiaki_discovery_service_fini(&gDiscovery);
-	gDiscoveryRunning = false;
+	std::lock_guard lock(gDiscoveryMutex);
+	DiscoveryStopLocked();
+}
+
+// ---- Waking a console ----------------------------------------------------------------------------
+
+// One row of Windows' neighbour (ARP) table.
+struct Neighbour {
+	std::string address;
+	uint8_t mac[6] = {};
+	bool reachable = false; // answered recently (NlnsReachable); otherwise stale, probed, ...
+};
+
+std::vector<Neighbour> NeighbourTable()
+{
+	std::vector<Neighbour> out;
+	PMIB_IPNET_TABLE2 table = nullptr;
+	if(GetIpNetTable2(AF_INET, &table) != NO_ERROR || !table)
+		return out;
+	for(ULONG i = 0; i < table->NumEntries; ++i)
+	{
+		const MIB_IPNET_ROW2 &row = table->Table[i];
+		if(row.PhysicalAddressLength != 6 || row.State == NlnsUnreachable || row.State == NlnsIncomplete)
+			continue;
+		Neighbour n;
+		n.address = Ipv4Text(row.Address.Ipv4.sin_addr);
+		std::memcpy(n.mac, row.PhysicalAddress, 6);
+		n.reachable = row.State == NlnsReachable || row.State == NlnsPermanent;
+		out.push_back(n);
+	}
+	FreeMibTable(table);
+	return out;
+}
+
+// The console's current address from the neighbour table ("" = not there). A reachable row wins.
+std::string PickNeighbour(const std::vector<Neighbour> &table, const uint8_t mac[6])
+{
+	static const uint8_t none[6] = {};
+	if(std::memcmp(mac, none, 6) == 0)
+		return {};
+	std::string found;
+	for(const Neighbour &n : table)
+		if(std::memcmp(n.mac, mac, 6) == 0)
+		{
+			if(n.reachable)
+				return n.address;
+			if(found.empty())
+				found = n.address;
+		}
+	return found;
+}
+
+struct WakeTarget {
+	std::string address;
+	std::string why; // "neighbour table", "saved address", "broadcast, 'Wi-Fi'"
+	bool broadcast = false;
+};
+
+// Where a wake packet goes: the address the neighbour table has for the console (its address now, if
+// it was seen lately), the address the client names (where it was last seen), and every local subnet's
+// broadcast address (a console that got a new address while resting, or one never seen on this network).
+// An IPv6 address is left out: consoles are woken over IPv4. With `sandbox` only this PC's own addresses.
+std::vector<WakeTarget> ChooseWakeTargets(const std::string &given, const std::string &neighbour, const std::vector<Subnet> &subnets, bool sandbox)
+{
+	std::vector<WakeTarget> out;
+	auto allowed = [&](const std::string &a) { return !a.empty() && a.find(':') == std::string::npos && (!sandbox || IsLoopback(a)); };
+	if(allowed(neighbour))
+		out.push_back({neighbour, "neighbour table", false});
+	if(allowed(given) && given != neighbour)
+		out.push_back({given, "saved address", false});
+	if(sandbox)
+		return out;
+	for(const Subnet &n : subnets)
+		out.push_back({Ipv4Text(n.broadcast), "broadcast, '" + n.adapter + "'", true});
+	if(subnets.empty() && out.empty())
+		out.push_back({"255.255.255.255", "broadcast", true});
+	return out;
+}
+
+void SendWakeResult(bool ok, const char *code, const std::string &neighbour, uint32_t unicast, uint32_t broadcast, const std::string &detail)
+{
+	Writer w(Msg::WakeResult);
+	w.u8(ok ? 1 : 0).str(code).str(neighbour).u32(unicast).u32(broadcast).str(detail);
+	Send(w);
+}
+
+std::string MacText(const uint8_t mac[6])
+{
+	char s[18] = {};
+	std::snprintf(s, sizeof(s), "%02x:%02x:%02x:%02x:%02x:%02x", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+	return s;
 }
 
 void Wake(Reader &r)
@@ -220,18 +530,69 @@ void Wake(Reader &r)
 	const bool ps5 = r.u8() != 0;
 	if(!r.ok())
 		return;
+	uint8_t mac[6] = {};
+	const bool haveMac = r.left() >= 6; // protocol 5
+	if(haveMac)
+		r.raw(mac, 6);
 	// The registration key is ASCII hex (\0 padded); the wake credential is its numeric value.
-	if(std::strlen(hex) > 8)
+	const size_t keyLength = strnlen(hex, 16);
+	if(keyLength == 0 || keyLength > 8 || std::strspn(hex, "0123456789abcdefABCDEF") != keyLength)
 	{
-		Log(kError, "Wake: unexpected registration key format");
+		Log(kError, "Wake: unexpected registration key format (invalid key length %zu): link the console again", keyLength);
+		SendWakeResult(false, nxe::WakeCode::kBadKey, {}, 0, 0, {});
 		return;
 	}
 	const uint64_t credential = std::strtoull(hex, nullptr, 16);
-	const ChiakiErrorCode err = chiaki_discovery_wakeup(&gLog, nullptr, address.c_str(), credential, ps5);
-	if(err != CHIAKI_ERR_SUCCESS)
-		Log(kError, "Wake failed: %s", chiaki_error_string(err));
+	const bool sandbox = NetSandbox();
+	const std::string neighbour = haveMac ? PickNeighbour(NeighbourTable(), mac) : std::string();
+	const std::vector<WakeTarget> targets = ChooseWakeTargets(address, neighbour, sandbox ? std::vector<Subnet>{} : LocalSubnets(), sandbox);
+	if(targets.empty())
+	{
+		Log(kWarning, "Wake: console %s: no address known and no local network to send to", haveMac ? MacText(mac).c_str() : "(no MAC)");
+		SendWakeResult(false, nxe::WakeCode::kNoTarget, neighbour, 0, 0, {});
+		return;
+	}
+	uint32_t unicast = 0, broadcast = 0;
+	std::string sent, failed;
+	const unsigned port = ps5 ? 9302 : 987;
+	// One socket for every wake packet, bound once. Without it libchiaki makes a new socket per packet,
+	// and while the search holds port 9304 each of them logged "failed to bind port ..." (twice a second
+	// while a console wakes up). Wake runs on the command thread only.
+	static ChiakiDiscovery wakeSocket{};
+	static bool wakeSocketReady = false;
+	if(!wakeSocketReady)
+		wakeSocketReady = chiaki_discovery_init(&wakeSocket, &gLog, AF_INET) == CHIAKI_ERR_SUCCESS;
+	for(const WakeTarget &t : targets)
+	{
+		const ChiakiErrorCode err = chiaki_discovery_wakeup(&gLog, wakeSocketReady ? &wakeSocket : nullptr, t.address.c_str(), credential, ps5);
+		const std::string item = t.address + ":" + std::to_string(port) + " (" + t.why + ")";
+		if(err == CHIAKI_ERR_SUCCESS)
+		{
+			(t.broadcast ? broadcast : unicast)++;
+			sent += (sent.empty() ? "" : ", ") + item;
+		}
+		else
+			failed += (failed.empty() ? "" : ", ") + item + ": " + chiaki_error_string(err);
+	}
+	const std::string detail = "sent to " + (sent.empty() ? std::string("nothing") : sent) + (failed.empty() ? "" : "; failed: " + failed);
+	// A client sends Wake again every second while it waits: the same line once a minute is enough.
+	static std::string lastLine;
+	static uint64_t lastLineMs = 0;
+	const std::string line = MacText(mac) + address + neighbour + detail;
+	const bool repeat = line == lastLine && GetTickCount64() - lastLineMs < 60000;
+	if(!repeat)
+	{
+		lastLine = line;
+		lastLineMs = GetTickCount64();
+	}
+	if(!repeat || unicast + broadcast == 0)
+		Log(unicast + broadcast ? kInfo : kError, "Wake: console %s, credential from registration key (%zu hex chars) ok; neighbour table says %s (saved %s); %s",
+	    haveMac ? MacText(mac).c_str() : "(no MAC)", keyLength, neighbour.empty() ? "nothing" : neighbour.c_str(), address.empty() ? "none" : address.c_str(),
+	    detail.c_str());
+	if(unicast + broadcast == 0)
+		SendWakeResult(false, nxe::WakeCode::kSendFailed, neighbour, 0, 0, detail);
 	else
-		Log(kInfo, "Wake packet sent to %s", address.c_str());
+		SendWakeResult(true, nxe::WakeCode::kOk, neighbour, unicast, broadcast, detail);
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -249,11 +610,51 @@ void RegistReset()
 	gRegistStarted = false;
 }
 
-void SendRegistFailure(const char *error)
+// A failed link: the engine's sentence (older clients show it as it is), and since protocol 5 the code,
+// the console's RP-Application-Reason and its HTTP answer, for the client's own words.
+void SendRegistFailure(const char *error, const char *code = nxe::RegistCode::kBadRequest, uint32_t reason = 0, uint32_t http = 0)
 {
+	char extra[128] = {};
+	if(http)
+		std::snprintf(extra, sizeof(extra), ", HTTP %u", http);
+	if(reason)
+		std::snprintf(extra + std::strlen(extra), sizeof(extra) - std::strlen(extra), ", RP-Application-Reason %#x (%s)", reason,
+		              chiaki_rp_application_reason_string(reason));
+	Log(kWarning, "Link failed: %s (code %s%s)", error, code, extra);
 	Writer w(Msg::RegistResult);
-	w.u8(0).str(error);
+	w.u8(0).str(error).str(code).u32(reason).u32(http);
 	Send(w);
+}
+
+// libchiaki's step a link failed at (see regist.c in CMakeLists.txt) as the protocol's code.
+const char *RegistCodeForStage(int stage)
+{
+	switch(stage)
+	{
+		case 1: return nxe::RegistCode::kNoAnswer;
+		case 2: return nxe::RegistCode::kSearchFailed;
+		case 3: return nxe::RegistCode::kConnectFailed;
+		case 4: return nxe::RegistCode::kNoResponse;
+		case 5: return nxe::RegistCode::kRefused;
+		case 6:
+		case 7: return nxe::RegistCode::kPsnConnection;
+		default: return nxe::RegistCode::kBadResponse;
+	}
+}
+
+const char *RegistTextForStage(int stage)
+{
+	switch(stage)
+	{
+		case 1: return "the console did not answer the search (keep the code on its screen; both devices must be on the same network)";
+		case 2: return "the search could not be sent (no network?)";
+		case 3: return "the console answered but took no connection for the request";
+		case 4: return "the console did not answer the request";
+		case 5: return "the console refused the link";
+		case 6:
+		case 7: return "the connection to the console broke during the exchange";
+		default: return "the console's answer could not be read";
+	}
 }
 
 void OnRegistEvent(ChiakiRegistEvent *event, void *)
@@ -269,9 +670,9 @@ void OnRegistEvent(ChiakiRegistEvent *event, void *)
 			break;
 		}
 		case CHIAKI_REGIST_EVENT_TYPE_FINISHED_FAILED:
-			SendRegistFailure("the console rejected the code (check the 8-digit code and that both devices are on the same network)");
+			SendRegistFailure(RegistTextForStage(nxe_regist_stage), RegistCodeForStage(nxe_regist_stage), nxe_regist_reason, nxe_regist_http);
 			break;
-		case CHIAKI_REGIST_EVENT_TYPE_FINISHED_CANCELED: SendRegistFailure("registration cancelled"); break;
+		case CHIAKI_REGIST_EVENT_TYPE_FINISHED_CANCELED: SendRegistFailure("registration cancelled", nxe::RegistCode::kCancelled); break;
 	}
 }
 
@@ -286,6 +687,11 @@ void RegistStart(Reader &r)
 	info.console_pin = r.u32();
 	if(!r.ok())
 		return SendRegistFailure("bad request");
+	if(NetSandbox() && address != "255.255.255.255" && !IsLoopback(address))
+		return SendRegistFailure("sandbox: only addresses on this PC", nxe::RegistCode::kSearchFailed);
+	if(address == "255.255.255.255" && NetSandbox())
+		return SendRegistFailure("sandbox: no broadcast", nxe::RegistCode::kSearchFailed);
+	Log(kInfo, "Link: search to %s:9295 (%s)", address.c_str(), info.target >= CHIAKI_TARGET_PS5_UNKNOWN ? "PS5" : "PS4");
 	info.host = address.c_str(); // copied by chiaki_regist_start
 	info.broadcast = address == "255.255.255.255";
 	info.psn_online_id = nullptr;
@@ -315,7 +721,9 @@ void ListDevices(uint32_t requestId, std::string token)
 			const ChiakiErrorCode err = chiaki_holepunch_list_devices(token.c_str(), type, &devices, &count, &gLog);
 			if(err != CHIAKI_ERR_SUCCESS)
 			{
-				if(error.empty())
+				// (Only the PS5 request can say something went wrong: PSN has no such list for PS4 consoles, so that
+				// request always fails. Its failure once hid "no PS5 on this account" behind "device list failed".)
+				if(error.empty() && type == CHIAKI_HOLEPUNCH_CONSOLE_TYPE_PS5)
 					error = std::string("PSN device list failed: ") + chiaki_error_string(err);
 				continue;
 			}
@@ -350,13 +758,199 @@ void NewDeviceUid(uint32_t requestId)
 }
 
 // ------------------------------------------------------------------------------------------------
+// Packet priority (SessionParams.priority)
+//
+// What this PC sends to the console during a stream (controller input, the loss reports, the
+// microphone) is marked as time-critical traffic. On Wi-Fi the PC's own radio then sends it ahead of
+// ordinary traffic (WMM "video" class), and a router that honours the mark does the same. The picture
+// travels the other way and is marked, or not, by the console: nothing here changes that. On a cable
+// there is no queue to jump, so there is nothing to gain.
+//
+// Windows ignores a plain IP_TOS on a socket; the mark has to be asked for through qWAVE. It is loaded
+// when first wanted: Windows editions without it (some server and stripped-down ones) run the engine
+// exactly as before, and the stream goes on unmarked.
+
+struct Qwave {
+	HMODULE dll = nullptr;
+	BOOL(WINAPI *create)(PQOS_VERSION, PHANDLE) = nullptr;
+	BOOL(WINAPI *close)(HANDLE) = nullptr;
+	BOOL(WINAPI *add)(HANDLE, SOCKET, PSOCKADDR, QOS_TRAFFIC_TYPE, DWORD, PQOS_FLOWID) = nullptr;
+	bool ok = false;
+};
+
+const Qwave &GetQwave()
+{
+	static const Qwave q = [] {
+		Qwave w;
+		w.dll = LoadLibraryExW(L"qwave.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+		if(!w.dll)
+			return w;
+		w.create = reinterpret_cast<decltype(w.create)>(reinterpret_cast<void *>(GetProcAddress(w.dll, "QOSCreateHandle")));
+		w.close = reinterpret_cast<decltype(w.close)>(reinterpret_cast<void *>(GetProcAddress(w.dll, "QOSCloseHandle")));
+		w.add = reinterpret_cast<decltype(w.add)>(reinterpret_cast<void *>(GetProcAddress(w.dll, "QOSAddSocketToFlow")));
+		w.ok = w.create && w.close && w.add;
+		return w;
+	}();
+	return q;
+}
+
+// The class asked for. "Audio/video" (DSCP 40, WMM video class) by default: ahead of ordinary traffic,
+// and the radio may still bundle packets, which matters with a controller that reports 1000 times a
+// second. NXE_QOS_TYPE=voice asks for the "voice" class instead (DSCP 56), for experiments.
+QOS_TRAFFIC_TYPE PriorityClass(const char **name, int *dscp)
+{
+	char v[16] = {};
+	const bool voice = GetEnvironmentVariableA("NXE_QOS_TYPE", v, sizeof(v)) > 0 && _stricmp(v, "voice") == 0;
+	*name = voice ? "voice" : "audio/video";
+	*dscp = voice ? 56 : 40;
+	return voice ? QOSTrafficTypeVoice : QOSTrafficTypeAudioVideo;
+}
+
+// Marks a connected socket. Returns the handle to close when the socket is done with (nullptr = not
+// marked; `error` then says why).
+HANDLE MarkSocket(SOCKET sock, std::string &error)
+{
+	const Qwave &q = GetQwave();
+	if(!q.ok)
+	{
+		error = "this Windows has no qWAVE (qwave.dll)";
+		return nullptr;
+	}
+	QOS_VERSION version{1, 0};
+	HANDLE handle = nullptr;
+	if(!q.create(&version, &handle))
+	{
+		error = "QOSCreateHandle failed (error " + std::to_string(GetLastError()) + ")";
+		return nullptr;
+	}
+	const char *name = nullptr;
+	int dscp = 0;
+	const QOS_TRAFFIC_TYPE type = PriorityClass(&name, &dscp);
+	QOS_FLOWID flow = 0;
+	// The socket is connected, so no destination is named. Non-adaptive: the mark is set at once,
+	// without qWAVE first probing whether the network takes it.
+	if(!q.add(handle, sock, nullptr, type, QOS_NON_ADAPTIVE_FLOW, &flow))
+	{
+		error = "QOSAddSocketToFlow failed (error " + std::to_string(GetLastError()) + ")";
+		q.close(handle);
+		return nullptr;
+	}
+	error = std::string("class ") + name + ", DSCP " + std::to_string(dscp);
+	return handle;
+}
+
+void UnmarkSocket(HANDLE handle)
+{
+	if(handle)
+		GetQwave().close(handle);
+}
+
+// Developer check ("nixani-engine.exe --qostest <address>"): marks a UDP socket the way a stream's is
+// marked and sends two seconds of small packets to the discard port of that address, so the mark can
+// be looked at with a packet capture (for example "pktmon start --capture --pkt-size 64" as
+// administrator, or Wireshark with the filter "udp.port == 9": the IP header's DSCP field).
+int QosTest(const char *address)
+{
+	WSADATA wsa{};
+	WSAStartup(MAKEWORD(2, 2), &wsa);
+	sockaddr_in to{};
+	to.sin_family = AF_INET;
+	to.sin_port = htons(9);
+	if(inet_pton(AF_INET, address, &to.sin_addr) != 1)
+	{
+		std::printf("qostest: \"%s\" is not an IPv4 address\n", address);
+		return 2;
+	}
+	const SOCKET sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+	if(sock == INVALID_SOCKET || connect(sock, reinterpret_cast<const sockaddr *>(&to), sizeof(to)) != 0)
+	{
+		std::printf("qostest: could not open a socket to %s (error %d)\n", address, WSAGetLastError());
+		return 2;
+	}
+	std::string info;
+	const HANDLE handle = MarkSocket(sock, info);
+	std::printf("qostest: %s: %s\n", handle ? "socket marked" : "NOT marked", info.c_str());
+	int sent = 0;
+	for(int i = 0; i < 200; ++i)
+	{
+		const char payload[32] = "nixani-engine qostest";
+		if(send(sock, payload, sizeof(payload), 0) == sizeof(payload))
+			++sent;
+		Sleep(10);
+	}
+	std::printf("qostest: %d of 200 packets sent to %s port 9\n", sent, address);
+	UnmarkSocket(handle);
+	closesocket(sock);
+	return handle ? 0 : 1;
+}
+
+// ------------------------------------------------------------------------------------------------
 // The Remote Play session
 
 // RegistPsn runs as a session that ends once the console has handed over its keys: what such a
 // session reports goes out as registration messages instead of session ones.
 std::atomic<bool> gPsnRegist{false}, gPsnRegistDone{false};
 
-void SendState(nxe::SessionPhase phase, bool isError, const std::string &text)
+// The protocol's code for how a session ended (SessionState.code, protocol 5).
+std::string SessionCodeFor(ChiakiQuitReason reason)
+{
+	switch(reason)
+	{
+		case CHIAKI_QUIT_REASON_SESSION_REQUEST_RP_IN_USE: return nxe::SessionCode::kInUse;
+		case CHIAKI_QUIT_REASON_SESSION_REQUEST_CONNECTION_REFUSED: return nxe::SessionCode::kRefused;
+		case CHIAKI_QUIT_REASON_SESSION_REQUEST_RP_CRASH: return nxe::SessionCode::kCrash;
+		case CHIAKI_QUIT_REASON_SESSION_REQUEST_RP_VERSION_MISMATCH: return nxe::SessionCode::kVersion;
+		case CHIAKI_QUIT_REASON_PSN_REGIST_FAILED: {
+			if(nxe_psn_regist_timed_out)
+				return nxe::SessionCode::kPsnTimeout;
+			std::string code = nxe::SessionCode::kPsnRegist;
+			if(nxe_regist_reason)
+			{
+				char hex[16];
+				std::snprintf(hex, sizeof(hex), ":%x", nxe_regist_reason);
+				code += hex;
+			}
+			return code;
+		}
+		case CHIAKI_QUIT_REASON_STREAM_CONNECTION_UNKNOWN:
+		case CHIAKI_QUIT_REASON_STREAM_CONNECTION_REMOTE_DISCONNECTED: return nxe::SessionCode::kDisconnected;
+		case CHIAKI_QUIT_REASON_CTRL_UNKNOWN:
+		case CHIAKI_QUIT_REASON_CTRL_CONNECT_FAILED:
+		case CHIAKI_QUIT_REASON_CTRL_CONNECTION_REFUSED: return nxe::SessionCode::kCtrl;
+		default: return {};
+	}
+}
+
+// One word for a libchiaki error, for the "internet:<step>:<error>" codes.
+const char *ErrorWord(ChiakiErrorCode err)
+{
+	switch(err)
+	{
+		case CHIAKI_ERR_TIMEOUT: return "timeout";
+		case CHIAKI_ERR_HTTP_NONOK: return "http";
+		case CHIAKI_ERR_HOST_DOWN:
+		case CHIAKI_ERR_HOST_UNREACH: return "unreachable";
+		case CHIAKI_ERR_CONNECTION_REFUSED: return "refused";
+		case CHIAKI_ERR_CANCELED: return "canceled";
+		case CHIAKI_ERR_NETWORK:
+		case CHIAKI_ERR_DISCONNECTED: return "network";
+		default: return "other";
+	}
+}
+
+// A session's PSN link ended without the keys: the RegistResult code for it.
+std::string RegistCodeForPsnEnd(const std::string &sessionCode)
+{
+	if(sessionCode.rfind(nxe::SessionCode::kInternet, 0) == 0)
+		return sessionCode; // not reached through PSN: the internet step says where it stopped
+	if(sessionCode == nxe::SessionCode::kPsnTimeout)
+		return nxe::RegistCode::kPsnTimeout;
+	if(nxe_regist_stage == 5)
+		return nxe::RegistCode::kRefused;
+	return nxe::RegistCode::kPsnConnection;
+}
+
+void SendState(nxe::SessionPhase phase, bool isError, const std::string &text, const std::string &code = {})
 {
 	if(gPsnRegist.load())
 	{
@@ -374,12 +968,15 @@ void SendState(nxe::SessionPhase phase, bool isError, const std::string &text)
 			if(why.rfind(internet, 0) == 0)
 				why = "the console could not be reached through PlayStation Network" + why.substr(internet.size()) +
 				      ". It has to be on (or in rest mode with its internet connection kept), signed in to this account, with Remote Play enabled";
-			SendRegistFailure(why.c_str());
+			else if(code == nxe::SessionCode::kPsnTimeout)
+				why = "the console was reached through PlayStation Network but did not hand over its keys in time";
+			SendRegistFailure(why.c_str(), RegistCodeForPsnEnd(code).c_str(), nxe_regist_stage == 5 ? nxe_regist_reason : 0,
+			                  nxe_regist_stage == 5 ? nxe_regist_http : 0);
 		}
 		return;
 	}
 	Writer w(Msg::SessionState);
-	w.u8(static_cast<uint8_t>(phase)).u8(isError ? 1 : 0).str(text);
+	w.u8(static_cast<uint8_t>(phase)).u8(isError ? 1 : 0).str(text).str(code);
 	Send(w);
 }
 
@@ -405,6 +1002,12 @@ struct Session {
 	int hapticLevel = 3, triggerLevel = 3;
 	uint32_t audioChannels = 2;
 	std::atomic<uint64_t> fecFailures{0}, keyframeRequests{0};
+
+	// Protocol 4: the console's on-screen keyboard is open (between its "open" and "close"), and the
+	// packet priority mark on the stream's socket.
+	std::atomic<bool> keyboardOpen{false};
+	bool priority = false;
+	HANDLE qos = nullptr;
 
 	std::thread statsThread;
 	std::atomic<bool> statsStop{false};
@@ -460,7 +1063,31 @@ void OnEvent(ChiakiEvent *event, void *user)
 	{
 		case CHIAKI_EVENT_CONNECTED:
 			self->streaming = true;
+			if(self->priority && !self->qos)
+			{
+				std::string info;
+				self->qos = MarkSocket(self->session.stream_connection.takion.sock, info);
+				if(self->qos)
+					Log(kInfo, "Packet priority: what this PC sends to the console is marked (%s)", info.c_str());
+				else
+					Log(kWarning, "Packet priority: not marked, the stream runs as usual (%s)", info.c_str());
+			}
 			SendState(nxe::SessionPhase::Streaming, false, {});
+			break;
+		// The console's on-screen keyboard (only reported when the session was started with keyboard = 1).
+		case CHIAKI_EVENT_KEYBOARD_OPEN:
+		case CHIAKI_EVENT_KEYBOARD_TEXT_CHANGE: {
+			const bool open = event->type == CHIAKI_EVENT_KEYBOARD_OPEN;
+			if(open)
+				self->keyboardOpen = true;
+			Writer w(open ? Msg::KeyboardOpen : Msg::KeyboardTextChanged);
+			w.str(event->keyboard.text_str ? event->keyboard.text_str : "");
+			Send(w);
+			break;
+		}
+		case CHIAKI_EVENT_KEYBOARD_REMOTE_CLOSE:
+			self->keyboardOpen = false;
+			Send(Msg::KeyboardClosed);
 			break;
 		case CHIAKI_EVENT_REGIST:
 			if(gPsnRegist.load() && !gPsnRegistDone.exchange(true))
@@ -521,7 +1148,12 @@ void OnEvent(ChiakiEvent *event, void *user)
 			std::string reason = chiaki_quit_reason_string(event->quit.reason);
 			if(event->quit.reason_str && *event->quit.reason_str)
 				reason += std::string(": ") + event->quit.reason_str;
-			SendState(nxe::SessionPhase::Ended, chiaki_quit_reason_is_error(event->quit.reason), reason);
+			if(event->quit.reason == CHIAKI_QUIT_REASON_PSN_REGIST_FAILED && nxe_psn_regist_timed_out)
+				reason = "The console was reached through PSN but did not send its keys in time";
+			const std::string code = SessionCodeFor(event->quit.reason);
+			// How often a socket said "readable" with nothing to read (Windows), handled by waiting again.
+			Log(kInfo, "Session ended: %s%s%s; spurious socket wakeups: %lu", reason.c_str(), code.empty() ? "" : ", code ", code.c_str(), nxe_spurious_wakeups);
+			SendState(nxe::SessionPhase::Ended, chiaki_quit_reason_is_error(event->quit.reason), reason, code);
 			break;
 		}
 		default: break;
@@ -532,39 +1164,52 @@ void RunPsnConnect(Session *s)
 {
 	SetThreadDescription(GetCurrentThread(), L"PSN connect");
 	const ChiakiHolepunchConsoleType type = s->session.target >= CHIAKI_TARGET_PS5_UNKNOWN ? CHIAKI_HOLEPUNCH_CONSOLE_TYPE_PS5 : CHIAKI_HOLEPUNCH_CONSOLE_TYPE_PS4;
-	auto fail = [&](const char *what, ChiakiErrorCode err) {
+	auto fail = [&](const char *what, const char *id, ChiakiErrorCode err) {
 		if(s->psnCancel.load())
 			return;
 		Log(kWarning, "Internet play: %s failed: %s", what, chiaki_error_string(err));
-		SendState(nxe::SessionPhase::Ended, true, std::string("internet connection failed (") + what + ": " + chiaki_error_string(err) + ")");
+		SendState(nxe::SessionPhase::Ended, true, std::string("internet connection failed (") + what + ": " + chiaki_error_string(err) + ")",
+		          std::string(nxe::SessionCode::kInternet) + ":" + id + ":" + ErrorWord(err));
 	};
-	auto step = [&](const char *stage, const char *what, auto fn) {
+	auto step = [&](const char *stage, const char *what, const char *id, auto fn) {
 		if(s->psnCancel.load())
 			return false;
 		SendState(nxe::SessionPhase::Connecting, false, stage);
+		const uint64_t began = GetTickCount64();
 		const ChiakiErrorCode err = fn();
 		if(err != CHIAKI_ERR_SUCCESS)
 		{
-			fail(what, err);
+			fail(what, id, err);
 			return false;
 		}
-		Log(kInfo, "Internet play: %s ok", what);
+		Log(kInfo, "Internet play: %s ok (%.1f s)", what, (GetTickCount64() - began) / 1000.0);
 		return true;
 	};
 	// Same order as chiaki-ng: UPnP (optional port mapping), PSN session, offer, start, punch control hole.
-	if(!step("Checking your router (UPnP)...", "UPnP discovery", [&] { return chiaki_holepunch_upnp_discover(s->holepunch); }) ||
-	   !step("Creating the PSN session...", "PSN session", [&] { return chiaki_holepunch_session_create(s->holepunch); }) ||
-	   !step("Sending connection offer...", "offer", [&] { return holepunch_session_create_offer(s->holepunch); }) ||
-	   !step("Waiting for the console to answer...", "console start", [&] { return chiaki_holepunch_session_start(s->holepunch, s->deviceUid, type); }) ||
-	   !step("Punching through the routers...", "control hole punch", [&] { return chiaki_holepunch_session_punch_hole(s->holepunch, CHIAKI_HOLEPUNCH_PORT_TYPE_CTRL); }))
+	if(!step("Checking your router (UPnP)...", "UPnP discovery", "upnp", [&] { return chiaki_holepunch_upnp_discover(s->holepunch); }) ||
+	   !step("Creating the PSN session...", "PSN session", "psn-session", [&] { return chiaki_holepunch_session_create(s->holepunch); }) ||
+	   !step("Sending connection offer...", "offer", "offer", [&] { return holepunch_session_create_offer(s->holepunch); }) ||
+	   !step("Waiting for the console to answer...", "console start", "console-start", [&] { return chiaki_holepunch_session_start(s->holepunch, s->deviceUid, type); }) ||
+	   !step("Punching through the routers...", "control hole punch", "punch", [&] { return chiaki_holepunch_session_punch_hole(s->holepunch, CHIAKI_HOLEPUNCH_PORT_TYPE_CTRL); }))
 		return;
+	{
+		int32_t increment = 0;
+		bool random = false;
+		if(chiaki_holepunch_session_get_stun_allocation(s->holepunch, &increment, &random))
+			Log(kInfo, "Internet play: this side's router %s (STUN port step %d)",
+			    random ? "changes ports at random (hard to punch through)"
+			    : increment < 0 ? "was not tested"
+			    : increment ? "rewrites ports in steps (port rewriting NAT detected)"
+			                : "keeps ports as they are",
+			    increment);
+	}
 	if(s->psnCancel.load())
 		return;
 	SendState(nxe::SessionPhase::Connecting, false, "Starting the stream...");
 	const ChiakiErrorCode err = chiaki_session_start(&s->session);
 	if(err != CHIAKI_ERR_SUCCESS)
 	{
-		fail("session start", err);
+		fail("session start", "session-start", err);
 		return;
 	}
 	s->started = true;
@@ -586,8 +1231,11 @@ void SessionStop(bool announce)
 	if(s->psnThread.joinable())
 	{
 		s->psnCancel = true;
+		// Only the connecting is told to stop. The thread that listens to PSN stays up: chiaki_holepunch_session_fini
+		// needs it to take our session off PlayStation Network. (Stopping it here left every session there, the ones of
+		// failed and cancelled tries too, and a console that still has the old one can refuse the next try.)
 		if(s->holepunch)
-			chiaki_holepunch_main_thread_cancel(s->holepunch, true);
+			chiaki_holepunch_main_thread_cancel(s->holepunch, false);
 		s->psnThread.join();
 	}
 	if(s->started)
@@ -597,6 +1245,7 @@ void SessionStop(bool announce)
 	}
 	if(s->init)
 		chiaki_session_fini(&s->session); // also ends the PSN session (internet play)
+	UnmarkSocket(s->qos);
 	if(s->opusInit)
 		chiaki_opus_decoder_fini(&s->opus);
 	if(s->micInit)
@@ -612,6 +1261,11 @@ void StartSession(const nxe::SessionParams &p, bool autoRegist)
 	gSession = std::make_unique<Session>();
 	Session *s = gSession.get();
 	std::memcpy(s->deviceUid, p.deviceUid, sizeof(s->deviceUid));
+	// What a link inside this session (internet play, RegistPsn) reports starts from nothing.
+	nxe_regist_stage = 0;
+	nxe_regist_http = nxe_regist_reason = 0;
+	nxe_psn_regist_timed_out = 0;
+	nxe_spurious_wakeups = 0;
 	chiaki_orientation_tracker_init(&s->orient);
 
 	ChiakiConnectInfo ci{};
@@ -626,14 +1280,23 @@ void StartSession(const nxe::SessionParams &p, bool autoRegist)
 	                                                              : CHIAKI_VIDEO_RESOLUTION_PRESET_1080p;
 	chiaki_connect_video_profile_preset(&ci.video_profile, res, p.fps <= 30 ? CHIAKI_VIDEO_FPS_PRESET_30 : CHIAKI_VIDEO_FPS_PRESET_60);
 	if(p.bitrateKbps > 0)
-		ci.video_profile.bitrate = p.bitrateKbps;
+		ci.video_profile.bitrate = std::min(p.bitrateKbps, nxe::kMaxBitrateKbps);
+	// The minimum never asks for more than the bitrate itself. Linking through PSN asks for none.
+	const uint32_t minBitrate = autoRegist ? 0 : std::min(p.minBitrateKbps, ci.video_profile.bitrate);
+	nxe_min_bandwidth_kbps = minBitrate;
+	nxe_console_target_bitrate = 0;
+	const uint32_t lossPermille = std::min(p.lossReportPermille, nxe::kMaxLossReportPermille);
+	s->priority = p.priority && !autoRegist;
 	ci.video_profile.codec = p.codec == 2 ? CHIAKI_CODEC_H265_HDR : p.codec == 1 ? CHIAKI_CODEC_H265 : CHIAKI_CODEC_H264;
 	ci.video_profile_auto_downgrade = true; // e.g. a base PS4 cannot do 1080p
-	ci.enable_keyboard = false;
+	ci.enable_keyboard = p.keyboard && !autoRegist;
 	ci.enable_dualsense = p.dualsense;
 	ci.audio_video_disabled = CHIAKI_NONE_DISABLED;
 	ci.auto_regist = autoRegist;
-	ci.packet_loss_max = 0.05;
+	// libchiaki tells the console five times a second how many packets arrived and how many were lost,
+	// and never reports more loss than this share. The console answers reported loss by sending a lower
+	// quality picture. 0 = "nothing was lost" is reported whatever happens (the client's "hold the bitrate").
+	ci.packet_loss_max = lossPermille / 1000.0;
 	ci.enable_idr_on_fec_failure = true; // ask for a recovery frame immediately instead of waiting
 
 	auto fail = [&](const std::string &why) {
@@ -683,6 +1346,9 @@ void StartSession(const nxe::SessionParams &p, bool autoRegist)
 
 	Log(kInfo, "Connecting to %s (%s, %up, %u kbps, %s)", p.internet ? "the console over the internet" : p.host.c_str(), p.ps5 ? "PS5" : "PS4",
 	    p.resolution, ci.video_profile.bitrate, p.codec == 2 ? "HEVC HDR10" : p.codec == 1 ? "HEVC" : "H.264");
+	if(!autoRegist && (minBitrate || lossPermille != 50 || s->priority || ci.enable_keyboard))
+		Log(kInfo, "Session options: minimum bitrate %u kbps, loss reported up to %.1f %%, packet priority %s, on-screen keyboard %s", minBitrate,
+		    lossPermille / 10.0, s->priority ? "on" : "off", ci.enable_keyboard ? "taken over" : "left to the console");
 	SendState(nxe::SessionPhase::Connecting, false, {});
 
 	if(p.internet)
@@ -720,6 +1386,7 @@ void StartSession(const nxe::SessionParams &p, bool autoRegist)
 			chiaki_packet_stats_get(&s->session.stream_connection.packet_stats, false, &received, &lost);
 			Writer w(Msg::Stats);
 			w.u64(received).u64(lost).u32(static_cast<uint32_t>(s->session.rtt_us)).u64(s->fecFailures.load()).u64(s->keyframeRequests.load());
+			w.u32(nxe_console_target_bitrate); // a plain read of a number another thread writes: a stale value is fine here
 			Send(w);
 		}
 	});
@@ -732,6 +1399,8 @@ void SessionStart(Reader &r)
 	const nxe::SessionParams p = nxe::ReadSessionParams(r);
 	if(!r.ok())
 		return SendState(nxe::SessionPhase::Ended, true, "bad session request");
+	if(NetSandbox() && (p.internet || !IsLoopback(p.host)))
+		return SendState(nxe::SessionPhase::Ended, true, "sandbox: only consoles on this PC");
 	StartSession(p, false);
 }
 
@@ -748,6 +1417,8 @@ void RegistPsn(Reader &r)
 	r.raw(p.accountId, sizeof(p.accountId));
 	if(!r.ok() || p.psnToken.empty())
 		return SendRegistFailure("bad request");
+	if(NetSandbox())
+		return SendRegistFailure("sandbox: no PlayStation Network", nxe::RegistCode::kPsnConnection);
 	p.internet = true;
 	p.dualsense = false;
 	p.resolution = 720;
@@ -840,6 +1511,194 @@ void MicAudio(Reader &r)
 	}
 }
 
+// The console's on-screen keyboard: only while the console has it open.
+void KeyboardText(Reader &r)
+{
+	Session *s = gSession.get();
+	std::string text = r.str();
+	if(!s || !r.ok() || !s->streaming.load() || !s->keyboardOpen.load())
+		return;
+	if(text.size() > nxe::kMaxKeyboardText)
+	{
+		// Cut at a character boundary: a UTF-8 continuation byte is 10xxxxxx.
+		size_t n = nxe::kMaxKeyboardText;
+		while(n > 0 && (static_cast<unsigned char>(text[n]) & 0xC0) == 0x80)
+			--n;
+		text.resize(n);
+	}
+	if(const size_t zero = text.find('\0'); zero != std::string::npos)
+		text.resize(zero); // libchiaki takes a C string
+	chiaki_session_keyboard_set_text(&s->session, text.c_str());
+}
+
+void KeyboardClose(bool accept)
+{
+	Session *s = gSession.get();
+	if(!s || !s->streaming.load() || !s->keyboardOpen.load())
+		return;
+	if(accept)
+		chiaki_session_keyboard_accept(&s->session);
+	else
+		chiaki_session_keyboard_reject(&s->session);
+}
+
+// ------------------------------------------------------------------------------------------------
+// Developer check ("nixani-engine.exe --selftest"): the parts of linking, waking and internet play that
+// can be checked without a console or a network. Sockets only on 127.0.0.1. Prints one line per check
+// and returns the number that failed.
+
+int SelfTest()
+{
+	gLogToStdout = true;
+	int failed = 0, total = 0;
+	auto check = [&](bool ok, const std::string &what) {
+		++total;
+		if(!ok)
+			++failed;
+		std::printf("%s %s\n", ok ? "ok  " : "FAIL", what.c_str());
+	};
+	chiaki_log_init(&gLog, CHIAKI_LOG_ALL & ~(CHIAKI_LOG_VERBOSE | CHIAKI_LOG_DEBUG), &OnChiakiLog, nullptr);
+	if(chiaki_lib_init() != CHIAKI_ERR_SUCCESS)
+	{
+		std::printf("FAIL libchiaki init\n");
+		return 1;
+	}
+
+	// C1: a "would block" answer after the socket was reported readable is waited out, not taken as a
+	// broken connection. Two UDP sockets on 127.0.0.1 talk RUDP (the PSN connection's protocol); the
+	// first two receives are made to answer WSAEWOULDBLOCK.
+	{
+		SOCKET a = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP), b = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+		sockaddr_in sa{}, sb{};
+		sa.sin_family = sb.sin_family = AF_INET;
+		sa.sin_addr.s_addr = sb.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		int len = sizeof(sa);
+		bool ready = bind(a, reinterpret_cast<sockaddr *>(&sa), sizeof(sa)) == 0 && bind(b, reinterpret_cast<sockaddr *>(&sb), sizeof(sb)) == 0 &&
+		             getsockname(a, reinterpret_cast<sockaddr *>(&sa), &len) == 0 && (len = sizeof(sb), getsockname(b, reinterpret_cast<sockaddr *>(&sb), &len) == 0) &&
+		             connect(a, reinterpret_cast<sockaddr *>(&sb), sizeof(sb)) == 0 && connect(b, reinterpret_cast<sockaddr *>(&sa), sizeof(sa)) == 0;
+		ChiakiRudp ra = ready ? chiaki_rudp_init(&a, &gLog) : nullptr;
+		ChiakiRudp rb = ready ? chiaki_rudp_init(&b, &gLog) : nullptr;
+		check(ra && rb, "two RUDP ends on 127.0.0.1");
+		if(ra && rb)
+		{
+			check(chiaki_rudp_send_init_message(rb) == CHIAKI_ERR_SUCCESS, "RUDP init message sent");
+			nxe_spurious_wakeups = 0;
+			nxe_inject_wouldblock = 2;
+			RudpMessage m{};
+			const ChiakiErrorCode err = chiaki_rudp_select_recv(ra, 1500, &m);
+			check(err == CHIAKI_ERR_SUCCESS && m.type == INIT_REQUEST,
+			      std::string("C1: receive after two WSAEWOULDBLOCK answers succeeds (") + chiaki_error_string(err) + ")");
+			check(nxe_spurious_wakeups == 2 && nxe_inject_wouldblock == 0, "C1: both were counted as spurious wakeups (" + std::to_string(nxe_spurious_wakeups) + ")");
+			if(err == CHIAKI_ERR_SUCCESS)
+				chiaki_rudp_message_pointers_free(&m);
+			// Nothing sent: the wait ends as a timeout, not as a network error.
+			const ChiakiErrorCode quiet = chiaki_rudp_select_recv(ra, 1500, &m);
+			check(quiet == CHIAKI_ERR_TIMEOUT, std::string("C1: nothing to read ends as a timeout (") + chiaki_error_string(quiet) + ")");
+			nxe_inject_wouldblock = 0;
+		}
+		if(ra)
+			chiaki_rudp_fini(ra); // closes its socket
+		else
+			closesocket(a);
+		if(rb)
+			chiaki_rudp_fini(rb);
+		else
+			closesocket(b);
+	}
+
+	// C14: STUN answers with a private address are skipped.
+	{
+		const struct {
+			const char *address;
+			bool isPrivate;
+		} cases[] = {{"10.1.2.3", true},   {"172.16.0.1", true},  {"172.31.255.1", true}, {"172.32.0.1", false},  {"192.168.1.1", true},
+		             {"100.64.0.1", true}, {"100.127.9.9", true}, {"100.128.0.1", false}, {"169.254.3.4", true}, {"127.0.0.1", true},
+		             {"8.8.8.8", false},   {"203.0.113.5", false}, {"81.2.69.160", false}, {"not an address", false}};
+		bool all = true;
+		std::string wrong;
+		for(const auto &c : cases)
+			if((nxe_stun_address_is_private(c.address) != 0) != c.isPrivate)
+			{
+				all = false;
+				wrong += std::string(" ") + c.address;
+			}
+		check(all, "C14: private STUN answers recognised (10/8, 172.16/12, 192.168/16, 100.64/10, link-local, loopback)" + wrong);
+	}
+
+	// C3: where a wake goes.
+	{
+		const uint8_t mac[6] = {0xaa, 0xbb, 0xcc, 0x00, 0x11, 0x22}, other[6] = {1, 2, 3, 4, 5, 6}, none[6] = {};
+		std::vector<Neighbour> table(3);
+		table[0].address = "192.168.1.20";
+		std::memcpy(table[0].mac, mac, 6);
+		table[1].address = "192.168.1.23";
+		std::memcpy(table[1].mac, mac, 6);
+		table[1].reachable = true;
+		table[2].address = "192.168.1.30";
+		std::memcpy(table[2].mac, other, 6);
+		table[2].reachable = true;
+		check(PickNeighbour(table, mac) == "192.168.1.23", "C3: neighbour table: the reachable row for the console's MAC wins");
+		check(PickNeighbour({table[0]}, mac) == "192.168.1.20", "C3: neighbour table: a stale row is used when it is the only one");
+		check(PickNeighbour(table, none).empty() && PickNeighbour({table[2]}, mac).empty(), "C3: neighbour table: no MAC / not there = nothing");
+
+		Subnet wifi;
+		wifi.adapter = "Wi-Fi";
+		inet_pton(AF_INET, "192.168.1.5", &wifi.address);
+		inet_pton(AF_INET, "255.255.255.0", &wifi.mask);
+		wifi.broadcast.s_addr = wifi.address.s_addr | ~wifi.mask.s_addr;
+		auto list = [](const std::vector<WakeTarget> &t) {
+			std::string s;
+			for(const WakeTarget &w : t)
+				s += (s.empty() ? "" : " ") + w.address;
+			return s;
+		};
+		std::vector<WakeTarget> t = ChooseWakeTargets("192.168.1.20", "192.168.1.23", {wifi}, false);
+		check(list(t) == "192.168.1.23 192.168.1.20 192.168.1.255", "C3: wake goes to the neighbour-table address, the saved one and the subnet broadcast: " + list(t));
+		t = ChooseWakeTargets("", "", {wifi}, false);
+		check(list(t) == "192.168.1.255", "C3: linked through PSN, never seen here (no address): the subnet broadcast: " + list(t));
+		t = ChooseWakeTargets("", "", {}, false);
+		check(list(t) == "255.255.255.255", "C3: no address and no subnet found: 255.255.255.255: " + list(t));
+		t = ChooseWakeTargets("192.168.1.23", "192.168.1.23", {}, false);
+		check(list(t) == "192.168.1.23", "C3: the same address twice is sent to once: " + list(t));
+		t = ChooseWakeTargets("fe80::1", "", {wifi}, false);
+		check(list(t) == "192.168.1.255", "C9: an IPv6 address is left out: " + list(t));
+		t = ChooseWakeTargets("192.168.1.20", "192.168.1.23", {wifi}, true);
+		check(t.empty(), "sandbox: nothing leaves this PC");
+		t = ChooseWakeTargets("127.0.0.1", "", {wifi}, true);
+		check(list(t) == "127.0.0.1", "sandbox: 127.0.0.1 only: " + list(t));
+		std::string seen;
+		for(const Subnet &s : LocalSubnets())
+			seen += (seen.empty() ? "" : ", ") + Ipv4Text(s.broadcast) + " ('" + s.adapter + "')";
+		std::printf("info this PC's subnets (read only, nothing sent): %s\n", seen.empty() ? "none" : seen.c_str());
+		check(LooksLikeVpn("NordLynx NordLynx Tunnel", IF_TYPE_ETHERNET_CSMACD) && LooksLikeVpn("x", IF_TYPE_PROP_VIRTUAL) &&
+		          !LooksLikeVpn("Wi-Fi Intel(R) Wi-Fi 6 AX200 160MHz", IF_TYPE_IEEE80211) && !LooksLikeVpn("Ethernet Realtek PCIe 2.5GbE", IF_TYPE_ETHERNET_CSMACD),
+		      "C8: VPN adapters are told from home network ones");
+	}
+
+	// C2 / C12 / C14: failure codes.
+	{
+		check(std::string(RegistCodeForStage(1)) == nxe::RegistCode::kNoAnswer && std::string(RegistCodeForStage(3)) == nxe::RegistCode::kConnectFailed &&
+		          std::string(RegistCodeForStage(5)) == nxe::RegistCode::kRefused && std::string(RegistCodeForStage(7)) == nxe::RegistCode::kPsnConnection &&
+		          std::string(RegistCodeForStage(0)) == nxe::RegistCode::kBadResponse,
+		      "C12: link stages become codes");
+		nxe_psn_regist_timed_out = 1;
+		check(SessionCodeFor(CHIAKI_QUIT_REASON_PSN_REGIST_FAILED) == nxe::SessionCode::kPsnTimeout, "C2: a PSN link that ran out of time is psn-timeout");
+		nxe_psn_regist_timed_out = 0;
+		nxe_regist_reason = nxe::kReasonUnknownPsnAccount;
+		check(SessionCodeFor(CHIAKI_QUIT_REASON_PSN_REGIST_FAILED) == "psn-regist:80108b02", "C2: a refused PSN link carries the console's reason");
+		nxe_regist_reason = 0;
+		check(SessionCodeFor(CHIAKI_QUIT_REASON_SESSION_REQUEST_RP_IN_USE) == nxe::SessionCode::kInUse && SessionCodeFor(CHIAKI_QUIT_REASON_STOPPED).empty(),
+		      "C15: in use / stopped");
+		check(RegistCodeForPsnEnd("internet:console-start:timeout") == "internet:console-start:timeout" && RegistCodeForPsnEnd("psn-timeout") == nxe::RegistCode::kPsnTimeout,
+		      "C13: a PSN link that did not reach the console says which step");
+		check(std::string(ErrorWord(CHIAKI_ERR_TIMEOUT)) == "timeout" && std::string(ErrorWord(CHIAKI_ERR_HTTP_NONOK)) == "http" &&
+		          std::string(ErrorWord(CHIAKI_ERR_HOST_UNREACH)) == "unreachable",
+		      "C14: error words");
+	}
+	std::printf("%d of %d checks failed\n", failed, total);
+	return failed;
+}
+
 // ------------------------------------------------------------------------------------------------
 
 void Dispatch(Msg type, Reader &r)
@@ -848,14 +1707,22 @@ void Dispatch(Msg type, Reader &r)
 	{
 		case Msg::Hello: {
 			const uint32_t version = r.u32();
-			if(version != nxe::kProtocolVersion)
-				Log(kWarning, "Client speaks protocol %u, this engine speaks %u", version, nxe::kProtocolVersion);
+			if(version < nxe::kProtocolVersion)
+				Log(kWarning,
+				    "The client speaks protocol %u, older than this engine's %u: it works as before, and what came after its version stays off. "
+				    "Update the client to use it",
+				    version, nxe::kProtocolVersion);
+			else if(version > nxe::kProtocolVersion)
+				Log(kWarning,
+				    "The client speaks protocol %u, newer than this engine's %u: messages and options this engine does not know are ignored. "
+				    "Update the engine to use them",
+				    version, nxe::kProtocolVersion);
 			Writer w(Msg::HelloReply);
 			w.u32(nxe::kProtocolVersion).str("nixani-engine " NXE_VERSION);
 			Send(w);
 			break;
 		}
-		case Msg::DiscoveryStart: DiscoveryStart(); break;
+		case Msg::DiscoveryStart: DiscoveryStart(r); break;
 		case Msg::DiscoveryStop: DiscoveryStop(); break;
 		case Msg::Wake: Wake(r); break;
 		case Msg::RegistStart: RegistStart(r); break;
@@ -880,6 +1747,9 @@ void Dispatch(Msg type, Reader &r)
 		case Msg::Pad: Pad(r); break;
 		case Msg::Mic: Mic(r); break;
 		case Msg::MicAudio: MicAudio(r); break;
+		case Msg::KeyboardText: KeyboardText(r); break;
+		case Msg::KeyboardAccept: KeyboardClose(true); break;
+		case Msg::KeyboardReject: KeyboardClose(false); break;
 		case Msg::LoginPin: {
 			const std::string pin = r.str();
 			if(gSession && gSession->init)
@@ -902,7 +1772,17 @@ void Dispatch(Msg type, Reader &r)
 			Send(w);
 			break;
 		}
-		default: break;
+		default: {
+			// A newer client's message: say so once per number, then ignore it.
+			static std::vector<uint16_t> told;
+			const auto number = static_cast<uint16_t>(type);
+			if(std::find(told.begin(), told.end(), number) == told.end() && told.size() < 32)
+			{
+				told.push_back(number);
+				Log(kWarning, "Message %u is not known to this engine (protocol %u): ignored", number, nxe::kProtocolVersion);
+			}
+			break;
+		}
 	}
 }
 
@@ -915,6 +1795,10 @@ int main(int argc, char **argv)
 		std::printf("nixani-engine %s (protocol %u)\n", NXE_VERSION, nxe::kProtocolVersion);
 		return 0;
 	}
+	if(argc >= 3 && std::strcmp(argv[1], "--qostest") == 0)
+		return QosTest(argv[2]);
+	if(argc >= 2 && std::strcmp(argv[1], "--selftest") == 0)
+		return SelfTest();
 
 	// The protocol owns the real standard output. Anything a library prints with printf goes nowhere
 	// instead of into the message stream.
