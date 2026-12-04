@@ -122,8 +122,15 @@ void Log(LogLevel level, const char *fmt, ...)
 	Send(w);
 }
 
+// The console answered the Ctrl login with a state libchiaki does not know (it knows 0 success, 1 PIN wrong). Seen as 0x2
+// (issue 013, chiaki issues 61 / 307, chiaki-ng 424): no session id follows and the session fails ~40 s later as
+// "Unknown". Only read here, to give that end its own code; how the session runs is not changed.
+std::atomic<bool> gLoginRefused{false};
+
 void OnChiakiLog(ChiakiLogLevel level, const char *msg, void *)
 {
+	if(msg && std::strstr(msg, "Ctrl received Login message with state:"))
+		gLoginRefused = true;
 	if(gLogToStdout)
 	{
 		std::printf("log  [chiaki] %s\n", msg);
@@ -1150,7 +1157,12 @@ void OnEvent(ChiakiEvent *event, void *user)
 				reason += std::string(": ") + event->quit.reason_str;
 			if(event->quit.reason == CHIAKI_QUIT_REASON_PSN_REGIST_FAILED && nxe_psn_regist_timed_out)
 				reason = "The console was reached through PSN but did not send its keys in time";
-			const std::string code = SessionCodeFor(event->quit.reason);
+			std::string code = SessionCodeFor(event->quit.reason);
+			if(code.empty() && gLoginRefused.load())
+			{
+				code = nxe::SessionCode::kLoginRefused;
+				reason = "The console turned the session down when it started (its sign-in step)";
+			}
 			// How often a socket said "readable" with nothing to read (Windows), handled by waiting again.
 			Log(kInfo, "Session ended: %s%s%s; spurious socket wakeups: %lu", reason.c_str(), code.empty() ? "" : ", code ", code.c_str(), nxe_spurious_wakeups);
 			SendState(nxe::SessionPhase::Ended, chiaki_quit_reason_is_error(event->quit.reason), reason, code);
@@ -1266,6 +1278,7 @@ void StartSession(const nxe::SessionParams &p, bool autoRegist)
 	nxe_regist_http = nxe_regist_reason = 0;
 	nxe_psn_regist_timed_out = 0;
 	nxe_spurious_wakeups = 0;
+	gLoginRefused = false;
 	chiaki_orientation_tracker_init(&s->orient);
 
 	ChiakiConnectInfo ci{};
@@ -1743,7 +1756,18 @@ void Dispatch(Msg type, Reader &r)
 		}
 		case Msg::NewDeviceUid: NewDeviceUid(r.u32()); break;
 		case Msg::SessionStart: SessionStart(r); break;
-		case Msg::SessionStop: SessionStop(true); break;
+		case Msg::SessionStop: {
+			// Engine 1.3.2: an optional byte asks for rest mode first (the player chose it when ending the stream).
+			const bool rest = r.left() >= 1 && r.u8() != 0;
+			if(rest && gSession && gSession->started && gSession->streaming)
+			{
+				const ChiakiErrorCode err = chiaki_session_goto_bed(&gSession->session);
+				Log(kInfo, "Rest mode asked of the console before stopping (%s)", err == CHIAKI_ERR_SUCCESS ? "sent" : chiaki_error_string(err));
+				Sleep(300); // the control connection sends it on its own thread: time for it to go out before the stop
+			}
+			SessionStop(true);
+			break;
+		}
 		case Msg::Pad: Pad(r); break;
 		case Msg::Mic: Mic(r); break;
 		case Msg::MicAudio: MicAudio(r); break;

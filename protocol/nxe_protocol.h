@@ -63,7 +63,7 @@ enum class Msg : uint16_t {
 	ListDevices = 30,    // u32 requestId, str psnToken        -> DevicesResult
 	NewDeviceUid = 31,   // u32 requestId                      -> DeviceUid
 	SessionStart = 40,   // see SessionParams
-	SessionStop = 41,    // (none)                             -> SessionStopped
+	SessionStop = 41,    // (none); engine 1.3.2+: optional u8 rest (1 = put the console in rest mode first) -> SessionStopped
 	Pad = 42,            // see PadState
 	LoginPin = 43,       // str pin
 	RequestKeyframe = 44, // (none)
@@ -153,6 +153,8 @@ constexpr const char *kPsnRegist = "psn-regist"; // internet play: the console's
 constexpr const char *kPsnTimeout = "psn-timeout"; // ... the same, ran out of time
 constexpr const char *kDisconnected = "disconnected"; // the stream stopped arriving
 constexpr const char *kCtrl = "ctrl";            // the control connection failed
+constexpr const char *kLoginRefused = "login-refused"; // engine 1.3.2+: the console turned the session down at its sign-in
+                                                     // step (Ctrl login state other than success or PIN; no session id follows)
 constexpr const char *kInternet = "internet";    // prefix, see above
 } // namespace SessionCode
 // RP-Application-Reason values the console sends with a refusal (RegistResult.consoleReason).
